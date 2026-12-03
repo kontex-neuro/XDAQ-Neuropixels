@@ -1,11 +1,25 @@
 name: Build XDAQ-Neuropixels Windows installer
 
+# Runs only in kontex-neuro/XDAQ-Neuropixels. This file is also on
+# open-ephys-plugins/XDAQ-Neuropixels (main is shared), where it must never run:
+# signing there would need Open Ephys's keys, and its artifacts are not ours.
 on:
     workflow_dispatch:
+        inputs:
+            sign:
+                description: Sign the plugin DLL and the installer with the Kontex EV certificate
+                type: boolean
+                default: true
 
 jobs:
     build-installer:
+        if: github.repository == 'kontex-neuro/XDAQ-Neuropixels'
         runs-on: windows-2022
+        permissions:
+            contents: read
+            id-token: write # Google Cloud Workload Identity Federation (signing)
+        env:
+            SIGN: ${{ inputs.sign }}
 
         steps:
             - name: Install build system
@@ -52,11 +66,85 @@ jobs:
               run: |
                   cmake --build plugin-GUI/Build --config Release --target open-ephys
 
-            - name: Build XDAQ-Neuropixels installer
+            - name: Build XDAQ-Neuropixels
               run: |
                   conan install . --build=missing --profile:all windows-2022-x64 -s build_type=Release
                   cmake -S . -B build/Release --preset conan-release -DGUI_BASE_DIR=plugin-GUI -DXDAQ_NP_BUILD_INSTALLER=ON
+                  cmake --build build/Release --preset conan-release --config Release
+
+            # Windows signing: the Kontex EV certificate in Google Cloud KMS.
+            - name: Authenticate to Google Cloud via WIF
+              if: env.SIGN == 'true'
+              uses: google-github-actions/auth@v3
+              with:
+                workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+                service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+            - name: Decode EV certificate
+              if: env.SIGN == 'true'
+              shell: pwsh
+              env:
+                  EV_CERT_BASE64: ${{ secrets.EV_CERT_BASE64 }}
+              run: |
+                $certPath = Join-Path $env:RUNNER_TEMP "ev_cert.crt"
+                [System.IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:EV_CERT_BASE64))
+                "EV_CERT_PATH=$certPath" >> $env:GITHUB_ENV
+
+            - name: Install Google Cloud KMS CNG provider
+              if: env.SIGN == 'true'
+              shell: pwsh
+              run: |
+                $zipUrl = "https://github.com/GoogleCloudPlatform/kms-integrations/releases/download/cng-v1.4/kmscng-1.4-windows-amd64.zip"
+                $expectedSha256 = "3c3570e4c7ff6e5ce21874b9cd595227e9e8bbe8183023f8121124c0e80738a3"
+                $zipPath = Join-Path $env:RUNNER_TEMP "kmscng.zip"
+                $extractDir = Join-Path $env:RUNNER_TEMP "kmscng"
+
+                Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+                $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+                if ($actualSha256 -ne $expectedSha256) {
+                  Write-Error "Error: kmscng zip sha256 mismatch (expected $expectedSha256, got $actualSha256)"
+                  exit 1
+                }
+
+                Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+                $msi = Get-ChildItem -Path $extractDir -Filter "*.msi" -Recurse | Select-Object -First 1
+                if (-not $msi) {
+                  Write-Error "Error: kmscng.msi not found in downloaded archive"
+                  exit 1
+                }
+                $proc = Start-Process msiexec.exe -ArgumentList "/i `"$($msi.FullName)`" /qn /norestart" -Wait -PassThru
+                if ($proc.ExitCode -ne 0) {
+                  Write-Error "Error: kmscng MSI install failed with exit code $($proc.ExitCode)"
+                  exit 1
+                }
+
+            # Sign the plugin in the build tree, so the installer packs the signed DLL.
+            - name: Sign plugin DLL
+              if: env.SIGN == 'true'
+              shell: pwsh
+              env:
+                  KMS_KEY_PATH: ${{ secrets.KMS_KEY_PATH }}
+              run: |
+                $dll = Get-ChildItem build/Release -Recurse -Filter "XDAQ-Neuropixels.dll" |
+                  Where-Object { $_.FullName -notmatch '_CPack_Packages' } |
+                  Select-Object -ExpandProperty FullName
+                if (@($dll).Count -ne 1) { throw "Expected one XDAQ-Neuropixels.dll in build/Release, found: $dll" }
+                ./.github/scripts/sign-windows.ps1 $dll
+
+            - name: Package XDAQ-Neuropixels installer
+              run: |
                   cmake --build build/Release --preset conan-release --config Release --target package
+
+            - name: Sign installer
+              if: env.SIGN == 'true'
+              shell: pwsh
+              env:
+                  KMS_KEY_PATH: ${{ secrets.KMS_KEY_PATH }}
+              run: |
+                $installer = Get-ChildItem build/Release -Filter "XDAQ-Neuropixels-*-windows-x64-installer.exe" |
+                  Select-Object -ExpandProperty FullName
+                if (@($installer).Count -ne 1) { throw "Expected one installer in build/Release, found: $installer" }
+                ./.github/scripts/sign-windows.ps1 $installer
 
             - name: Upload installer
               uses: actions/upload-artifact@v7
